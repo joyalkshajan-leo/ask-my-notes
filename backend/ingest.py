@@ -1,9 +1,7 @@
 
 import os
 import tempfile
-import chromadb
-from pypdf import PdfReader
-
+from pathlib import Path
 
 # --------------------------------------------------
 # 1. DIRECTORY CONFIGURATION
@@ -11,13 +9,34 @@ from pypdf import PdfReader
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
-# Vercel has a read-only application filesystem.
-# Use temporary storage when running on Vercel.
-if os.getenv("VERCEL") == "1":
+# Vercel and other serverless hosts have a read-only filesystem outside /tmp.
+# Redirect HOME and XDG_CACHE_HOME before importing chromadb so its ONNX model
+# and telemetry caches (evaluated from Path.home() at import time) stay writable.
+is_serverless = (
+    os.getenv("VERCEL") == "1"
+    or not os.access(BASE_DIR, os.W_OK)
+    or not os.access(os.path.expanduser("~"), os.W_OK)
+)
+
+if is_serverless:
     DATA_DIR = os.path.join(tempfile.gettempdir(), "ask-my-notes")
+    os.makedirs(DATA_DIR, exist_ok=True)
+    os.environ["HOME"] = DATA_DIR
+    os.environ["XDG_CACHE_HOME"] = os.path.join(DATA_DIR, ".cache")
 else:
     # Use the backend directory during local development.
     DATA_DIR = BASE_DIR
+
+os.environ.setdefault("ANONYMIZED_TELEMETRY", "False")
+
+import chromadb
+from chromadb.utils.embedding_functions.onnx_mini_lm_l6_v2 import ONNXMiniLM_L6_V2
+from pypdf import PdfReader
+
+if is_serverless:
+    ONNXMiniLM_L6_V2.DOWNLOAD_PATH = (
+        Path(DATA_DIR) / ".cache" / "chroma" / "onnx_models" / ONNXMiniLM_L6_V2.MODEL_NAME
+    )
 
 DB_DIR = os.path.join(DATA_DIR, "notes_db")
 DOCS_DIR = os.path.join(DATA_DIR, "docs")
