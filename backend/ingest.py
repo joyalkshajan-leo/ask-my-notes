@@ -5,9 +5,9 @@ from pypdf import PdfReader
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_DIR = os.path.join(BASE_DIR, "notes_db")
 DOCS_DIR = os.path.join(BASE_DIR, "docs")
+
 os.makedirs(DOCS_DIR, exist_ok=True)
 
-# The notes box, saved in a folder called notes_db
 client = chromadb.PersistentClient(path=DB_DIR)
 collection = client.get_or_create_collection("my_notes")
 
