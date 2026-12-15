@@ -1,91 +1,235 @@
+
 import os
+import tempfile
 import chromadb
 from pypdf import PdfReader
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DB_DIR = os.path.join(BASE_DIR, "notes_db")
-DOCS_DIR = os.path.join(BASE_DIR, "docs")
 
+# --------------------------------------------------
+# 1. DIRECTORY CONFIGURATION
+# --------------------------------------------------
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+# Vercel has a read-only application filesystem.
+# Use temporary storage when running on Vercel.
+if os.getenv("VERCEL") == "1":
+    DATA_DIR = os.path.join(tempfile.gettempdir(), "ask-my-notes")
+else:
+    # Use the backend directory during local development.
+    DATA_DIR = BASE_DIR
+
+DB_DIR = os.path.join(DATA_DIR, "notes_db")
+DOCS_DIR = os.path.join(DATA_DIR, "docs")
+
+# Create required directories.
+os.makedirs(DB_DIR, exist_ok=True)
 os.makedirs(DOCS_DIR, exist_ok=True)
 
+
+# --------------------------------------------------
+# 2. CHROMADB INITIALIZATION
+# --------------------------------------------------
+
+# Create persistent ChromaDB client.
 client = chromadb.PersistentClient(path=DB_DIR)
+
+# Create or connect to the existing collection.
 collection = client.get_or_create_collection("my_notes")
 
 
-def cut_into_pieces(text, size=800, overlap=100):
+# --------------------------------------------------
+# 3. TEXT CHUNKING
+# --------------------------------------------------
+
+def cut_into_pieces(text: str, size: int = 800, overlap: int = 100):
+    """
+    Divide text into smaller overlapping chunks.
+    """
+
+    if size <= 0:
+        raise ValueError("Chunk size must be greater than zero.")
+
+    if overlap < 0 or overlap >= size:
+        raise ValueError("Overlap must be smaller than chunk size.")
+
     pieces = []
-    start = 0
-    while start < len(text):
-        pieces.append(text[start:start + size])
-        start = start + size - overlap
+    step = size - overlap
+
+    for start in range(0, len(text), step):
+        piece = text[start:start + size]
+
+        if piece:
+            pieces.append(piece)
+
+        if start + size >= len(text):
+            break
+
     return pieces
 
 
+# --------------------------------------------------
+# 4. DELETE PDF CHUNKS
+# --------------------------------------------------
+
 def delete_pdf_chunks(filename: str):
-    """Remove all indexed chunks belonging to a given PDF filename."""
+    """
+    Remove all indexed chunks belonging to a PDF.
+    """
+
     if collection.count() == 0:
         return
-    collection.delete(where={"source": filename})
+
+    safe_name = os.path.basename(filename)
+
+    collection.delete(
+        where={"source": safe_name}
+    )
 
 
-def add_pdf(path):
+# --------------------------------------------------
+# 5. ADD PDF TO CHROMADB
+# --------------------------------------------------
+
+def add_pdf(path: str):
+    """
+    Extract PDF text, divide it into chunks,
+    and store the chunks in ChromaDB.
+    """
+
     name = os.path.basename(path)
+
     reader = PdfReader(path)
+
+    # Remove previously indexed chunks.
     delete_pdf_chunks(name)
+
     count = 0
+
     for page_number, page in enumerate(reader.pages, start=1):
+
         text = page.extract_text() or ""
-        for i, piece in enumerate(cut_into_pieces(text)):
+
+        pieces = cut_into_pieces(text)
+
+        for i, piece in enumerate(pieces):
+
             if piece.strip():
+
                 collection.upsert(
                     ids=[f"{name}-page{page_number}-{i}"],
                     documents=[piece],
-                    metadatas=[{"source": name, "page": page_number}],
+                    metadatas=[
+                        {
+                            "source": name,
+                            "page": page_number
+                        }
+                    ]
                 )
-                count = count + 1
+
+                count += 1
+
     print(f"Added {name}: {count} pieces")
+
     return count
 
 
+# --------------------------------------------------
+# 6. LIST UPLOADED DOCUMENTS
+# --------------------------------------------------
+
 def list_documents():
-    """Return indexed PDF documents with their chunk counts and file sizes."""
+    """
+    Return indexed PDF documents with their chunk
+    counts, page counts, and file sizes.
+    """
+
     chunk_counts = {}
     pages_by_doc = {}
+
     if collection.count() > 0:
-        data = collection.get(include=["metadatas"])
+
+        data = collection.get(
+            include=["metadatas"]
+        )
+
         for meta in data.get("metadatas") or []:
+
             if not meta:
                 continue
+
             src = meta.get("source")
+
             if not src:
                 continue
-            chunk_counts[src] = chunk_counts.get(src, 0) + 1
-            page = meta.get("page")
-            if page is not None:
-                pages_by_doc.setdefault(src, set()).add(page)
 
+            chunk_counts[src] = (
+                chunk_counts.get(src, 0) + 1
+            )
+
+            page = meta.get("page")
+
+            if page is not None:
+
+                pages_by_doc.setdefault(
+                    src, set()
+                ).add(page)
+
+    # Find PDFs stored on disk.
     files_on_disk = set()
+
     if os.path.isdir(DOCS_DIR):
+
         for fname in os.listdir(DOCS_DIR):
+
             if fname.lower().endswith(".pdf"):
                 files_on_disk.add(fname)
 
-    all_names = sorted(files_on_disk | set(chunk_counts.keys()))
+    all_names = sorted(
+        files_on_disk | set(chunk_counts.keys())
+    )
+
     docs = []
+
     for name in all_names:
+
         file_path = os.path.join(DOCS_DIR, name)
-        size_bytes = os.path.getsize(file_path) if os.path.isfile(file_path) else 0
-        docs.append({
-            "filename": name,
-            "pieces": chunk_counts.get(name, 0),
-            "pages": len(pages_by_doc.get(name, set())),
-            "size_bytes": size_bytes,
-        })
+
+        size_bytes = (
+            os.path.getsize(file_path)
+            if os.path.isfile(file_path)
+            else 0
+        )
+
+        docs.append(
+            {
+                "filename": name,
+                "pieces": chunk_counts.get(name, 0),
+                "pages": len(
+                    pages_by_doc.get(name, set())
+                ),
+                "size_bytes": size_bytes
+            }
+        )
+
     return docs
 
 
+# --------------------------------------------------
+# 7. LOCAL PDF PROCESSING
+# --------------------------------------------------
+
 if __name__ == "__main__":
+
     for file in os.listdir(DOCS_DIR):
+
         if file.lower().endswith(".pdf"):
-            add_pdf(os.path.join(DOCS_DIR, file))
-    print("total places in the notes box:", collection.count())
+
+            add_pdf(
+                os.path.join(DOCS_DIR, file)
+            )
+
+    print(
+        "Total pieces in the notes box:",
+        collection.count()
+    )
