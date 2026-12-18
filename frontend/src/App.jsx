@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import "./App.css";
 
-const API = import.meta.env.VITE_API_URL || "http://localhost:8000";
+const API = import.meta.env.PROD ? "/api" : "http://localhost:8000";
+
 
 const QUICK_PROMPTS = [
   "Summarize the main points from my notes",
@@ -48,6 +49,63 @@ function uniqueSources(sources = []) {
   return list;
 }
 
+function parseJsonSafe(text) {
+  try {
+    return text ? JSON.parse(text) : {};
+  } catch {
+    return null;
+  }
+}
+
+function uploadPdfWithProgress(file, onProgress) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    const formData = new FormData();
+    formData.append("file", file);
+
+    xhr.open("POST", `${API}/upload`);
+
+    xhr.upload.onprogress = (event) => {
+      if (event.lengthComputable && event.total > 0) {
+        const percent = Math.min(99, Math.round((event.loaded / event.total) * 100));
+        onProgress({ phase: "uploading", percent });
+      }
+    };
+
+    xhr.upload.onload = () => {
+      onProgress({ phase: "indexing", percent: 100 });
+    };
+
+    xhr.onload = () => {
+      const data = parseJsonSafe(xhr.responseText);
+      if (xhr.status >= 200 && xhr.status < 300 && data) {
+        resolve(data);
+        return;
+      }
+      const message =
+        data?.detail ||
+        (xhr.status === 413
+          ? `${file.name} exceeds the server upload size limit.`
+          : `Upload failed for ${file.name} (HTTP ${xhr.status}).`);
+      const err = new Error(message);
+      err.status = xhr.status;
+      reject(err);
+    };
+
+    xhr.onerror = () => {
+      const err = new Error(`Cannot reach backend at ${API}. Make sure FastAPI is running.`);
+      err.isNetwork = true;
+      reject(err);
+    };
+
+    xhr.onabort = () => {
+      reject(new Error(`Upload cancelled for ${file.name}.`));
+    };
+
+    xhr.send(formData);
+  });
+}
+
 function App() {
   const [question, setQuestion] = useState("");
   const [messages, setMessages] = useState([]);
@@ -56,9 +114,14 @@ function App() {
   const [documents, setDocuments] = useState([]);
   const [totalPieces, setTotalPieces] = useState(0);
   const [selectedDoc, setSelectedDoc] = useState(null);
-  const [backendOnline, setBackendOnline] = useState(true);
+  const [vaultFilter, setVaultFilter] = useState("");
 
-  const [uploading, setUploading] = useState(false);
+  const [backendStatus, setBackendStatus] = useState("checking"); // "checking" | "online" | "offline"
+  const [docsLoading, setDocsLoading] = useState(true);
+  const [refreshingDocs, setRefreshingDocs] = useState(false);
+  const [deletingDoc, setDeletingDoc] = useState(null);
+
+  const [uploadState, setUploadState] = useState(null);
   const [dragActive, setDragActive] = useState(false);
   const [notice, setNotice] = useState(null);
   const [copiedIndex, setCopiedIndex] = useState(null);
@@ -66,114 +129,216 @@ function App() {
   const fileInputRef = useRef(null);
   const chatEndRef = useRef(null);
   const workspaceRef = useRef(null);
+  const dragCounterRef = useRef(0);
+  const uploadingRef = useRef(false);
 
-  async function fetchDocuments() {
+  const uploading = Boolean(uploadState);
+  uploadingRef.current = uploading;
+
+  const fetchDocuments = useCallback(async ({ manual = false } = {}) => {
+    if (manual) {
+      setRefreshingDocs(true);
+    }
+
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 8000);
+
     try {
-      const res = await fetch(`${API}/documents`);
-      if (!res.ok) throw new Error("Offline");
-      const data = await res.json();
+      const res = await fetch(`${API}/documents`, { signal: controller.signal });
+      const data = parseJsonSafe(await res.text());
+      if (!res.ok || !data) {
+        throw new Error(data?.detail || `Server responded with HTTP ${res.status}`);
+      }
       setDocuments(data.documents || []);
       setTotalPieces(data.total_pieces || 0);
-      setBackendOnline(true);
+      setBackendStatus("online");
       setSelectedDoc((prev) =>
         prev && !(data.documents || []).some((d) => d.filename === prev) ? null : prev
       );
     } catch {
-      setBackendOnline(false);
+      setBackendStatus("offline");
+    } finally {
+      clearTimeout(timeoutId);
+      setDocsLoading(false);
+      setRefreshingDocs(false);
     }
-  }
-
-  useEffect(() => {
-    fetchDocuments();
   }, []);
 
   useEffect(() => {
-    chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
+    fetchDocuments();
+  }, [fetchDocuments]);
+
+  // Automatically check again on localhost if backend was started after the frontend
+  useEffect(() => {
+    if (backendStatus !== "offline") return;
+    const timer = setInterval(() => {
+      if (!uploadingRef.current) {
+        fetchDocuments();
+      }
+    }, 8000);
+    return () => clearInterval(timer);
+  }, [backendStatus, fetchDocuments]);
+
+  // Prevent browser from opening dropped PDFs if user drops slightly outside dropzone
+  useEffect(() => {
+    function preventWindowDrop(e) {
+      e.preventDefault();
+    }
+    window.addEventListener("dragover", preventWindowDrop);
+    window.addEventListener("drop", preventWindowDrop);
+    return () => {
+      window.removeEventListener("dragover", preventWindowDrop);
+      window.removeEventListener("drop", preventWindowDrop);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (messages.length > 0 || loading) {
+      chatEndRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
   }, [messages, loading]);
 
   useEffect(() => {
-    if (!notice) return;
+    if (!notice || notice.type === "error") return;
     const timer = setTimeout(() => setNotice(null), 4500);
     return () => clearTimeout(timer);
   }, [notice]);
 
   function scrollToWorkspace() {
-    workspaceRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
-  }
-
-  function triggerUpload() {
-    if (!uploading) {
-      fileInputRef.current?.click();
+    const el = workspaceRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const inView = rect.top >= 0 && rect.top <= window.innerHeight * 0.65;
+    if (!inView) {
+      el.scrollIntoView({ behavior: "smooth", block: "start" });
     }
   }
 
+  function triggerUpload() {
+    if (uploadingRef.current) return;
+    fileInputRef.current?.click();
+  }
+
   async function handleFiles(fileList) {
+    if (uploadingRef.current) return;
     const files = Array.from(fileList || []);
     if (files.length === 0) return;
 
-    const pdfFiles = files.filter((f) => f.name.toLowerCase().endsWith(".pdf"));
-    if (pdfFiles.length === 0) {
-      setNotice({ type: "error", text: "Only .pdf files are supported right now." });
+    const nonPdfCount = files.filter((f) => !f.name.toLowerCase().endsWith(".pdf")).length;
+    const nonEmptyPdfs = files.filter(
+      (f) => f.name.toLowerCase().endsWith(".pdf") && f.size > 0
+    );
+    const emptyPdfs = files.filter(
+      (f) => f.name.toLowerCase().endsWith(".pdf") && f.size === 0
+    );
+
+    if (nonEmptyPdfs.length === 0) {
+      const reason =
+        emptyPdfs.length > 0
+          ? `${emptyPdfs[0].name} is an empty file (0 bytes).`
+          : "Only .pdf files are supported right now.";
+      setNotice({ type: "error", text: reason });
       scrollToWorkspace();
+      if (fileInputRef.current) fileInputRef.current.value = "";
       return;
     }
 
     scrollToWorkspace();
-    setUploading(true);
-    let uploadedCount = 0;
+    uploadingRef.current = true;
+    setNotice(null);
+
+    const succeeded = [];
+    const errors = [];
     let totalAddedPieces = 0;
 
-    for (const file of pdfFiles) {
-      const formData = new FormData();
-      formData.append("file", file);
+    if (nonPdfCount > 0) {
+      errors.push(`Skipped ${nonPdfCount} non-PDF file${nonPdfCount > 1 ? "s" : ""}`);
+    }
+    if (emptyPdfs.length > 0) {
+      errors.push(`Skipped empty file: ${emptyPdfs.map((f) => f.name).join(", ")}`);
+    }
+
+    for (let i = 0; i < nonEmptyPdfs.length; i += 1) {
+      const file = nonEmptyPdfs[i];
+      setUploadState({
+        current: i + 1,
+        total: nonEmptyPdfs.length,
+        filename: file.name,
+        phase: "uploading",
+        percent: 0,
+      });
 
       try {
-        const res = await fetch(`${API}/upload`, {
-          method: "POST",
-          body: formData,
+        const data = await uploadPdfWithProgress(file, ({ phase, percent }) => {
+          setUploadState({
+            current: i + 1,
+            total: nonEmptyPdfs.length,
+            filename: file.name,
+            phase,
+            percent,
+          });
         });
-        const data = await res.json();
-        if (!res.ok) {
-          throw new Error(data.detail || `Failed to upload ${file.name}`);
-        }
-        uploadedCount += 1;
+
+        succeeded.push(data.filename || file.name);
         totalAddedPieces += data.pieces_added || 0;
         setDocuments(data.documents || []);
         setTotalPieces(data.total_pieces || 0);
-        setBackendOnline(true);
+        setBackendStatus("online");
       } catch (err) {
-        setNotice({
-          type: "error",
-          text: err.message || "Upload failed. Check if the backend is running.",
-        });
+        if (err.isNetwork) {
+          setBackendStatus("offline");
+        }
+        errors.push(err.message || `Failed to upload ${file.name}`);
       }
     }
 
-    if (uploadedCount > 0) {
-      const label = uploadedCount === 1 ? pdfFiles[0].name : `${uploadedCount} PDFs`;
+    if (errors.length > 0 && succeeded.length > 0) {
+      setNotice({
+        type: "error",
+        text: `Indexed ${succeeded.join(", ")} (${totalAddedPieces} chunks), but failed: ${errors.join(" · ")}`,
+      });
+    } else if (errors.length > 0) {
+      setNotice({
+        type: "error",
+        text: errors.join(" · "),
+      });
+    } else if (succeeded.length > 0) {
+      const label = succeeded.length === 1 ? succeeded[0] : `${succeeded.length} PDFs`;
       setNotice({
         type: "success",
         text: `Indexed ${label} (${totalAddedPieces} chunks ready).`,
       });
     }
-    setUploading(false);
+
+    uploadingRef.current = false;
+    setUploadState(null);
     if (fileInputRef.current) fileInputRef.current.value = "";
   }
 
-  async function handleDeleteDoc(e, filename) {
-    e.stopPropagation();
+  async function handleDeleteDoc(filename) {
+    if (deletingDoc) return;
+    setDeletingDoc(filename);
+
     try {
       const res = await fetch(`${API}/documents/${encodeURIComponent(filename)}`, {
         method: "DELETE",
       });
-      if (!res.ok) throw new Error("Failed to remove document");
-      const data = await res.json();
+      const data = parseJsonSafe(await res.text());
+      if (!res.ok || !data) {
+        throw new Error(data?.detail || "Failed to remove document");
+      }
       setDocuments(data.documents || []);
       setTotalPieces(data.total_pieces || 0);
+      setBackendStatus("online");
       if (selectedDoc === filename) setSelectedDoc(null);
       setNotice({ type: "success", text: `Removed ${filename} from vault.` });
-    } catch {
-      setNotice({ type: "error", text: `Could not remove ${filename}.` });
+    } catch (err) {
+      setNotice({
+        type: "error",
+        text: err.message || `Could not remove ${filename}.`,
+      });
+    } finally {
+      setDeletingDoc(null);
     }
   }
 
@@ -194,25 +359,32 @@ function App() {
           source: selectedDoc,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.detail || "Server error");
-      setBackendOnline(true);
+      const data = parseJsonSafe(await res.text());
+      if (!res.ok || !data) {
+        throw new Error(data?.detail || `Server error (HTTP ${res.status})`);
+      }
+      setBackendStatus("online");
       setMessages((old) => [
         ...old,
         { role: "bot", text: data.answer, sources: data.sources || [] },
       ]);
     } catch (err) {
-      setBackendOnline(false);
+      if (err instanceof TypeError) {
+        setBackendStatus("offline");
+      }
       setMessages((old) => [
         ...old,
         {
           role: "bot",
-          text: err.message || "Connection lost. Make sure FastAPI is running on port 8000.",
+          text:
+            err.message ||
+            `Connection lost. Make sure FastAPI is running on ${API}.`,
           isError: true,
         },
       ]);
+    } finally {
+      setLoading(false);
     }
-    setLoading(false);
   }
 
   function handleCopy(text, idx) {
@@ -221,34 +393,64 @@ function App() {
     setTimeout(() => setCopiedIndex(null), 1600);
   }
 
+  function onDragEnter(e) {
+    e.preventDefault();
+    e.stopPropagation();
+    if (uploadingRef.current) return;
+    dragCounterRef.current += 1;
+    setDragActive(true);
+  }
+
   function onDragOver(e) {
     e.preventDefault();
     e.stopPropagation();
-    setDragActive(true);
+    if (e.dataTransfer) {
+      e.dataTransfer.dropEffect = uploadingRef.current ? "none" : "copy";
+    }
   }
 
   function onDragLeave(e) {
     e.preventDefault();
     e.stopPropagation();
-    setDragActive(false);
+    dragCounterRef.current = Math.max(0, dragCounterRef.current - 1);
+    if (dragCounterRef.current === 0) {
+      setDragActive(false);
+    }
   }
 
   function onDrop(e) {
     e.preventDefault();
     e.stopPropagation();
+    dragCounterRef.current = 0;
     setDragActive(false);
+    if (uploadingRef.current) return;
     if (e.dataTransfer?.files?.length) {
       handleFiles(e.dataTransfer.files);
     }
   }
 
-  const stageIndex = !backendOnline
-    ? 0
-    : documents.length === 0
-      ? 1
-      : loading
-        ? 3
-        : 2;
+  const filteredDocuments = useMemo(() => {
+    const query = vaultFilter.trim().toLowerCase();
+    if (!query) return documents;
+    return documents.filter((doc) => doc.filename.toLowerCase().includes(query));
+  }, [documents, vaultFilter]);
+
+  const backendOnline = backendStatus === "online";
+  const stageIndex =
+    backendStatus !== "online"
+      ? 0
+      : documents.length === 0
+        ? 1
+        : loading
+          ? 3
+          : 2;
+
+  const statusLabel =
+    backendStatus === "checking"
+      ? "Connecting…"
+      : backendStatus === "online"
+        ? `${totalPieces} chunks`
+        : "Offline";
 
   return (
     <div className="site">
@@ -262,7 +464,7 @@ function App() {
         onChange={(e) => handleFiles(e.target.files)}
       />
 
-      {/* Proper Sticky Website Header / Navigation */}
+      {/* Sticky Website Header / Navigation */}
       <header className="site-header">
         <div className="header-inner">
           <a href="#top" className="logo-link">
@@ -277,18 +479,27 @@ function App() {
           </nav>
 
           <div className="header-actions">
-            <span className={`status-pill ${backendOnline ? "online" : "offline"}`}>
+            <span className={`status-pill ${backendStatus}`}>
               <span className="pulse-dot" />
-              {backendOnline ? `${totalPieces} chunks` : "Offline"}
+              {statusLabel}
             </span>
-            <button type="button" className="header-cta" onClick={triggerUpload}>
-              {uploading ? "Indexing…" : "+ Upload PDF"}
+            <button
+              type="button"
+              className="header-cta"
+              onClick={triggerUpload}
+              disabled={uploading}
+            >
+              {uploading
+                ? uploadState.phase === "indexing"
+                  ? "Indexing…"
+                  : `Uploading ${uploadState.percent}%`
+                : "+ Upload PDF"}
             </button>
           </div>
         </div>
       </header>
 
-      {/* Hero Banner inspired directly by the shared dark-ember / bold typography visual */}
+      {/* Hero Banner */}
       <section id="top" className="hero-section">
         <div className="hero-glow" aria-hidden="true" />
         <div className="hero-inner">
@@ -311,18 +522,23 @@ function App() {
                 <button type="button" className="primary-btn" onClick={scrollToWorkspace}>
                   Open Chat Workspace
                 </button>
-                <button type="button" className="secondary-btn" onClick={triggerUpload}>
-                  Upload PDF Notes
+                <button
+                  type="button"
+                  className="secondary-btn"
+                  onClick={triggerUpload}
+                  disabled={uploading}
+                >
+                  {uploading ? "Indexing PDF…" : "Upload PDF Notes"}
                 </button>
               </div>
 
               <div className="hero-metrics">
                 <div className="metric">
-                  <strong>{documents.length}</strong>
+                  <strong>{docsLoading ? "—" : documents.length}</strong>
                   <span>Indexed PDFs</span>
                 </div>
                 <div className="metric">
-                  <strong>{totalPieces}</strong>
+                  <strong>{docsLoading ? "—" : totalPieces}</strong>
                   <span>Vector Chunks</span>
                 </div>
                 <div className="metric">
@@ -367,14 +583,18 @@ function App() {
           <section className="vault-panel">
             <div
               className={`dropzone ${dragActive ? "dragging" : ""} ${uploading ? "uploading" : ""}`}
+              onDragEnter={onDragEnter}
               onDragOver={onDragOver}
               onDragLeave={onDragLeave}
               onDrop={onDrop}
               onClick={triggerUpload}
               role="button"
-              tabIndex={0}
+              tabIndex={uploading ? -1 : 0}
+              aria-disabled={uploading}
+              aria-busy={uploading}
               onKeyDown={(e) => {
-                if ((e.key === "Enter" || e.key === " ") && !uploading) {
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
                   triggerUpload();
                 }
               }}
@@ -390,75 +610,143 @@ function App() {
                 )}
               </div>
               <div className="dropzone-text">
-                <strong>{uploading ? "Indexing PDF…" : "Upload PDF Notes"}</strong>
-                <span>{dragActive ? "Drop file to index" : "Drag & drop or click to browse"}</span>
+                <strong>
+                  {uploading
+                    ? uploadState.phase === "indexing"
+                      ? `Indexing ${uploadState.current}/${uploadState.total}…`
+                      : `Uploading ${uploadState.current}/${uploadState.total} (${uploadState.percent}%)`
+                    : "Upload PDF Notes"}
+                </strong>
+                <span>
+                  {uploading
+                    ? uploadState.filename
+                    : dragActive
+                      ? "Drop PDF(s) to index"
+                      : "Drag & drop or click to browse"}
+                </span>
+                {uploading && (
+                  <div className="upload-progress" aria-hidden="true">
+                    <div
+                      className={`upload-progress-bar ${uploadState.phase === "indexing" ? "indeterminate" : ""}`}
+                      style={{
+                        width: uploadState.phase === "indexing" ? "100%" : `${uploadState.percent}%`,
+                      }}
+                    />
+                  </div>
+                )}
               </div>
             </div>
 
             {notice && (
-              <div className={`notice ${notice.type}`}>
+              <div className={`notice ${notice.type}`} role="status">
                 <span>{notice.text}</span>
+                <button
+                  type="button"
+                  className="notice-close"
+                  onClick={() => setNotice(null)}
+                  aria-label="Dismiss notification"
+                >
+                  ×
+                </button>
               </div>
             )}
 
             <div className="vault-header">
               <span>INDEXED VAULT ({documents.length})</span>
-              <span className="chunk-total">{totalPieces} chunks</span>
+              <div className="vault-actions">
+                <span className="chunk-total">{totalPieces} chunks</span>
+                <button
+                  type="button"
+                  className={`refresh-btn ${refreshingDocs ? "spinning" : ""}`}
+                  onClick={() => fetchDocuments({ manual: true })}
+                  disabled={refreshingDocs}
+                  title="Refresh document list"
+                  aria-label="Refresh document list"
+                >
+                  ↻
+                </button>
+              </div>
             </div>
 
-            <div className="doc-list">
-              <button
-                type="button"
-                className={`doc-item all-docs ${selectedDoc === null ? "selected" : ""}`}
-                onClick={() => setSelectedDoc(null)}
-              >
-                <span className="doc-dot" />
-                <div className="doc-meta">
-                  <strong>All Notes</strong>
-                  <small>Search across every indexed PDF</small>
-                </div>
-              </button>
+            {documents.length > 3 && (
+              <div className="vault-search-wrap">
+                <input
+                  type="search"
+                  className="vault-search"
+                  value={vaultFilter}
+                  onChange={(e) => setVaultFilter(e.target.value)}
+                  placeholder="Filter PDFs by name…"
+                  aria-label="Filter uploaded PDFs"
+                />
+              </div>
+            )}
 
-              {documents.length === 0 ? (
+            <div className="doc-list">
+              {docsLoading ? (
+                <div className="vault-skeletons" aria-label="Loading documents">
+                  <div className="doc-skeleton" />
+                  <div className="doc-skeleton" />
+                </div>
+              ) : backendStatus === "offline" && documents.length === 0 ? (
+                <div className="empty-vault offline-box">
+                  <span>Cannot reach backend at {API}</span>
+                  <button
+                    type="button"
+                    className="retry-btn"
+                    onClick={() => fetchDocuments({ manual: true })}
+                    disabled={refreshingDocs}
+                  >
+                    {refreshingDocs ? "Checking…" : "Retry Connection"}
+                  </button>
+                </div>
+              ) : documents.length === 0 ? (
                 <div className="empty-vault">
                   No PDFs indexed yet. Upload your first document above.
                 </div>
+              ) : filteredDocuments.length === 0 ? (
+                <div className="empty-vault">
+                  No PDFs match &ldquo;{vaultFilter}&rdquo;.
+                </div>
               ) : (
-                documents.map((doc) => (
-                  <div
-                    key={doc.filename}
-                    className={`doc-item ${selectedDoc === doc.filename ? "selected" : ""}`}
-                    onClick={() =>
-                      setSelectedDoc((cur) => (cur === doc.filename ? null : doc.filename))
-                    }
-                    role="button"
-                    tabIndex={0}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" || e.key === " ") {
-                        setSelectedDoc((cur) => (cur === doc.filename ? null : doc.filename));
-                      }
-                    }}
-                  >
-                    <span className="doc-dot" />
-                    <div className="doc-meta">
-                      <strong title={doc.filename}>{doc.filename}</strong>
-                      <small>
-                        {doc.pieces} chunks
-                        {doc.pages ? ` · ${doc.pages}p` : ""}
-                        {doc.size_bytes ? ` · ${formatBytes(doc.size_bytes)}` : ""}
-                      </small>
-                    </div>
-                    <button
-                      type="button"
-                      className="delete-doc"
-                      title={`Remove ${doc.filename}`}
-                      onClick={(e) => handleDeleteDoc(e, doc.filename)}
-                      aria-label={`Remove ${doc.filename}`}
+                filteredDocuments.map((doc) => {
+                  const isSelected = selectedDoc === doc.filename;
+                  const isDeleting = deletingDoc === doc.filename;
+                  return (
+                    <div
+                      key={doc.filename}
+                      className={`doc-item ${isSelected ? "selected" : ""} ${isDeleting ? "deleting" : ""}`}
                     >
-                      ×
-                    </button>
-                  </div>
-                ))
+                      <button
+                        type="button"
+                        className="doc-select"
+                        onClick={() =>
+                          setSelectedDoc((cur) => (cur === doc.filename ? null : doc.filename))
+                        }
+                        disabled={isDeleting}
+                      >
+                        <span className="doc-dot" />
+                        <div className="doc-meta">
+                          <strong title={doc.filename}>{doc.filename}</strong>
+                          <small>
+                            {doc.pieces} chunks
+                            {doc.pages ? ` · ${doc.pages}p` : ""}
+                            {doc.size_bytes ? ` · ${formatBytes(doc.size_bytes)}` : ""}
+                          </small>
+                        </div>
+                      </button>
+                      <button
+                        type="button"
+                        className="delete-doc"
+                        title={`Remove ${doc.filename}`}
+                        onClick={() => handleDeleteDoc(doc.filename)}
+                        disabled={Boolean(deletingDoc)}
+                        aria-label={`Remove ${doc.filename}`}
+                      >
+                        {isDeleting ? "…" : "×"}
+                      </button>
+                    </div>
+                  );
+                })
               )}
             </div>
           </section>
@@ -467,13 +755,38 @@ function App() {
           <main className="stage">
             <div className="stage-header">
               <div className="status-group">
-                <span className={`status-pill ${backendOnline ? "online" : "offline"}`}>
+                <span className={`status-pill ${backendStatus}`}>
                   <span className="pulse-dot" />
-                  {backendOnline ? "Engine Online" : "Backend Offline"}
+                  {backendStatus === "checking"
+                    ? "Checking Engine…"
+                    : backendOnline
+                      ? "Engine Online"
+                      : "Backend Offline"}
                 </span>
                 <span className="scope-pill">
                   Scope: <strong>{selectedDoc || "All Notes"}</strong>
+                  {selectedDoc && (
+                    <button
+                      type="button"
+                      className="scope-clear"
+                      onClick={() => setSelectedDoc(null)}
+                      title="Reset scope to All Notes"
+                      aria-label="Reset scope to All Notes"
+                    >
+                      ×
+                    </button>
+                  )}
                 </span>
+                {backendStatus === "offline" && (
+                  <button
+                    type="button"
+                    className="retry-pill"
+                    onClick={() => fetchDocuments({ manual: true })}
+                    disabled={refreshingDocs}
+                  >
+                    {refreshingDocs ? "Retrying…" : "Reconnect"}
+                  </button>
+                )}
               </div>
 
               {messages.length > 0 && (
@@ -502,6 +815,7 @@ function App() {
                         type="button"
                         className="chip"
                         onClick={() => askQuestion(p)}
+                        disabled={loading}
                       >
                         {p}
                       </button>
@@ -566,6 +880,7 @@ function App() {
                   title="Upload PDF"
                   onClick={triggerUpload}
                   disabled={uploading}
+                  aria-label="Upload PDF"
                 >
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9">
                     <path
@@ -578,7 +893,12 @@ function App() {
                 <input
                   value={question}
                   onChange={(e) => setQuestion(e.target.value)}
-                  onKeyDown={(e) => e.key === "Enter" && askQuestion()}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                      e.preventDefault();
+                      askQuestion();
+                    }
+                  }}
                   placeholder={
                     selectedDoc
                       ? `Ask something about ${selectedDoc}…`
@@ -619,7 +939,7 @@ function App() {
         </div>
       </section>
 
-      {/* Proper Website Footer */}
+      {/* Website Footer */}
       <footer className="site-footer">
         <div className="footer-inner">
           <div className="footer-brand">

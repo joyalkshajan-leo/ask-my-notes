@@ -3,6 +3,7 @@ import shutil
 from typing import Optional
 from dotenv import load_dotenv
 from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from groq import Groq
@@ -50,6 +51,12 @@ def get_documents():
     }
 
 
+def _save_upload_file(upload: UploadFile, dest_path: str) -> None:
+    os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+    with open(dest_path, "wb") as buffer:
+        shutil.copyfileobj(upload.file, buffer)
+
+
 @app.post("/upload")
 async def upload_pdf(file: UploadFile = File(...)):
     if not file.filename or not file.filename.lower().endswith(".pdf"):
@@ -59,15 +66,14 @@ async def upload_pdf(file: UploadFile = File(...)):
     dest_path = os.path.join(DOCS_DIR, safe_name)
 
     try:
-        with open(dest_path, "wb") as buffer:
-            shutil.copyfileobj(file.file, buffer)
+        await run_in_threadpool(_save_upload_file, file, dest_path)
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Failed to save PDF: {exc}")
     finally:
         await file.close()
 
     try:
-        pieces_added = add_pdf(dest_path)
+        pieces_added = await run_in_threadpool(add_pdf, dest_path)
     except Exception as exc:
         if os.path.isfile(dest_path):
             os.remove(dest_path)
@@ -81,11 +87,14 @@ async def upload_pdf(file: UploadFile = File(...)):
             detail="No selectable text was found in this PDF (scanned/image-only PDFs are not supported yet).",
         )
 
+    total_pieces = await run_in_threadpool(collection.count)
+    documents = await run_in_threadpool(list_documents)
+
     return {
         "filename": safe_name,
         "pieces_added": pieces_added,
-        "total_pieces": collection.count(),
-        "documents": list_documents(),
+        "total_pieces": total_pieces,
+        "documents": documents,
     }
 
 
