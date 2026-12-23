@@ -9,16 +9,28 @@ from pathlib import Path
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
+# Optional explicit persistent storage path (e.g. Render Disk / Railway Volume / Docker volume).
+custom_data_dir = os.getenv("DATA_DIR", "").strip()
+
 # Vercel and other serverless hosts have a read-only filesystem outside /tmp.
 # Redirect HOME and XDG_CACHE_HOME before importing chromadb so its ONNX model
 # and telemetry caches (evaluated from Path.home() at import time) stay writable.
 is_serverless = (
-    os.getenv("VERCEL") == "1"
-    or not os.access(BASE_DIR, os.W_OK)
-    or not os.access(os.path.expanduser("~"), os.W_OK)
+    not custom_data_dir
+    and (
+        os.getenv("VERCEL") == "1"
+        or not os.access(BASE_DIR, os.W_OK)
+        or not os.access(os.path.expanduser("~"), os.W_OK)
+    )
 )
 
-if is_serverless:
+if custom_data_dir:
+    DATA_DIR = custom_data_dir
+    os.makedirs(DATA_DIR, exist_ok=True)
+    if not os.access(os.path.expanduser("~"), os.W_OK):
+        os.environ["HOME"] = DATA_DIR
+        os.environ["XDG_CACHE_HOME"] = os.path.join(DATA_DIR, ".cache")
+elif is_serverless:
     DATA_DIR = os.path.join(tempfile.gettempdir(), "ask-my-notes")
     os.makedirs(DATA_DIR, exist_ok=True)
     os.environ["HOME"] = DATA_DIR
@@ -110,20 +122,19 @@ def delete_pdf_chunks(filename: str):
 # 5. ADD PDF TO CHROMADB
 # --------------------------------------------------
 
-def add_pdf(path: str):
+def add_pdf(path: str, batch_size: int = 100):
     """
     Extract PDF text, divide it into chunks,
-    and store the chunks in ChromaDB.
+    and store the chunks in ChromaDB in batches.
     """
 
     name = os.path.basename(path)
 
     reader = PdfReader(path)
 
-    # Remove previously indexed chunks.
-    delete_pdf_chunks(name)
-
-    count = 0
+    ids = []
+    documents = []
+    metadatas = []
 
     for page_number, page in enumerate(reader.pages, start=1):
 
@@ -134,20 +145,31 @@ def add_pdf(path: str):
         for i, piece in enumerate(pieces):
 
             if piece.strip():
-
-                collection.upsert(
-                    ids=[f"{name}-page{page_number}-{i}"],
-                    documents=[piece],
-                    metadatas=[
-                        {
-                            "source": name,
-                            "page": page_number
-                        }
-                    ]
+                ids.append(f"{name}-page{page_number}-{i}")
+                documents.append(piece)
+                metadatas.append(
+                    {
+                        "source": name,
+                        "page": page_number
+                    }
                 )
 
-                count += 1
+    if not ids:
+        print(f"Added {name}: 0 pieces")
+        return 0
 
+    # Only replace existing chunks once extraction succeeds.
+    delete_pdf_chunks(name)
+
+    for start in range(0, len(ids), batch_size):
+        end = start + batch_size
+        collection.upsert(
+            ids=ids[start:end],
+            documents=documents[start:end],
+            metadatas=metadatas[start:end],
+        )
+
+    count = len(ids)
     print(f"Added {name}: {count} pieces")
 
     return count
