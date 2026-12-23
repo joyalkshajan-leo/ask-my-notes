@@ -18,6 +18,9 @@ frontend/node_modules/
 frontend/dist/
 .vite/
 
+# Local Deployment Bundles
+deploy/
+
 # OS / Editor
 .DS_Store
 Thumbs.db

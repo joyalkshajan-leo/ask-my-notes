@@ -1,7 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import "./App.css";
 
-const API = (import.meta.env.VITE_API_URL || "http://localhost:8000").replace(/\/+$/, "");
+const RAW_API = (import.meta.env.VITE_API_URL || "").trim();
+const API = (RAW_API || (import.meta.env.DEV ? "http://localhost:8000" : "")).replace(/\/+$/, "");
+const IS_API_CONFIGURED = Boolean(API);
+const BACKEND_UNREACHABLE_MSG = import.meta.env.DEV
+  ? `Cannot reach backend at ${API}. Make sure FastAPI is running.`
+  : IS_API_CONFIGURED
+    ? "Cannot reach the document service right now. Please try again shortly."
+    : "Backend API URL is not configured yet. Set VITE_API_URL and rebuild.";
 
 
 const QUICK_PROMPTS = [
@@ -93,7 +100,7 @@ function uploadPdfWithProgress(file, onProgress) {
     };
 
     xhr.onerror = () => {
-      const err = new Error(`Cannot reach backend at ${API}. Make sure FastAPI is running.`);
+      const err = new Error(BACKEND_UNREACHABLE_MSG);
       err.isNetwork = true;
       reject(err);
     };
@@ -136,12 +143,19 @@ function App() {
   uploadingRef.current = uploading;
 
   const fetchDocuments = useCallback(async ({ manual = false } = {}) => {
+    if (!IS_API_CONFIGURED) {
+      setBackendStatus("offline");
+      setDocsLoading(false);
+      setRefreshingDocs(false);
+      return;
+    }
+
     if (manual) {
       setRefreshingDocs(true);
     }
 
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 8000);
+    const timeoutId = setTimeout(() => controller.abort(), 55000);
 
     try {
       const res = await fetch(`${API}/documents`, { signal: controller.signal });
@@ -168,9 +182,9 @@ function App() {
     fetchDocuments();
   }, [fetchDocuments]);
 
-  // Automatically check again on localhost if backend was started after the frontend
+  // Automatically check again in local dev if backend was started after the frontend
   useEffect(() => {
-    if (backendStatus !== "offline") return;
+    if (!import.meta.env.DEV || !IS_API_CONFIGURED || backendStatus !== "offline") return;
     const timer = setInterval(() => {
       if (!uploadingRef.current) {
         fetchDocuments();
@@ -221,6 +235,11 @@ function App() {
 
   async function handleFiles(fileList) {
     if (uploadingRef.current) return;
+    if (!IS_API_CONFIGURED) {
+      setNotice({ type: "error", text: BACKEND_UNREACHABLE_MSG });
+      if (fileInputRef.current) fileInputRef.current.value = "";
+      return;
+    }
     const files = Array.from(fileList || []);
     if (files.length === 0) return;
 
@@ -317,11 +336,19 @@ function App() {
 
   async function handleDeleteDoc(filename) {
     if (deletingDoc) return;
+    if (!IS_API_CONFIGURED) {
+      setNotice({ type: "error", text: BACKEND_UNREACHABLE_MSG });
+      return;
+    }
     setDeletingDoc(filename);
+
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 15000);
 
     try {
       const res = await fetch(`${API}/documents/${encodeURIComponent(filename)}`, {
         method: "DELETE",
+        signal: controller.signal,
       });
       const data = parseJsonSafe(await res.text());
       if (!res.ok || !data) {
@@ -335,9 +362,10 @@ function App() {
     } catch (err) {
       setNotice({
         type: "error",
-        text: err.message || `Could not remove ${filename}.`,
+        text: err.name === "AbortError" ? "Delete request timed out." : err.message || `Could not remove ${filename}.`,
       });
     } finally {
+      clearTimeout(timeoutId);
       setDeletingDoc(null);
     }
   }
@@ -348,7 +376,18 @@ function App() {
 
     setMessages((old) => [...old, { role: "user", text: promptText, scope: selectedDoc }]);
     if (typeof customText !== "string") setQuestion("");
+
+    if (!IS_API_CONFIGURED) {
+      setMessages((old) => [
+        ...old,
+        { role: "bot", text: BACKEND_UNREACHABLE_MSG, isError: true },
+      ]);
+      return;
+    }
+
     setLoading(true);
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 45000);
 
     try {
       const res = await fetch(`${API}/ask`, {
@@ -358,6 +397,7 @@ function App() {
           question: promptText,
           source: selectedDoc,
         }),
+        signal: controller.signal,
       });
       const data = parseJsonSafe(await res.text());
       if (!res.ok || !data) {
@@ -372,25 +412,34 @@ function App() {
       if (err instanceof TypeError) {
         setBackendStatus("offline");
       }
+      const message =
+        err.name === "AbortError"
+          ? "Request timed out. Please try again."
+          : err instanceof TypeError
+            ? BACKEND_UNREACHABLE_MSG
+            : err.message || BACKEND_UNREACHABLE_MSG;
       setMessages((old) => [
         ...old,
         {
           role: "bot",
-          text:
-            err.message ||
-            `Connection lost. Make sure FastAPI is running on ${API}.`,
+          text: message,
           isError: true,
         },
       ]);
     } finally {
+      clearTimeout(timeoutId);
       setLoading(false);
     }
   }
 
-  function handleCopy(text, idx) {
-    navigator.clipboard?.writeText(text);
-    setCopiedIndex(idx);
-    setTimeout(() => setCopiedIndex(null), 1600);
+  async function handleCopy(text, idx) {
+    try {
+      await navigator.clipboard?.writeText(text);
+      setCopiedIndex(idx);
+      setTimeout(() => setCopiedIndex(null), 1600);
+    } catch {
+      setNotice({ type: "error", text: "Could not copy to clipboard." });
+    }
   }
 
   function onDragEnter(e) {
@@ -689,15 +738,17 @@ function App() {
                 </div>
               ) : backendStatus === "offline" && documents.length === 0 ? (
                 <div className="empty-vault offline-box">
-                  <span>Cannot reach backend at {API}</span>
-                  <button
-                    type="button"
-                    className="retry-btn"
-                    onClick={() => fetchDocuments({ manual: true })}
-                    disabled={refreshingDocs}
-                  >
-                    {refreshingDocs ? "Checking…" : "Retry Connection"}
-                  </button>
+                  <span>{BACKEND_UNREACHABLE_MSG}</span>
+                  {IS_API_CONFIGURED && (
+                    <button
+                      type="button"
+                      className="retry-btn"
+                      onClick={() => fetchDocuments({ manual: true })}
+                      disabled={refreshingDocs}
+                    >
+                      {refreshingDocs ? "Checking…" : "Retry Connection"}
+                    </button>
+                  )}
                 </div>
               ) : documents.length === 0 ? (
                 <div className="empty-vault">
